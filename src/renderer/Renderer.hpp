@@ -59,6 +59,11 @@ private:
     bool tintOnGPU = true;
     bool fadeOnGPU = true;
     bool useActiveColors = true;
+    bool cullBlackBlending = true;
+    // Reads the active color from the color sprite instead of calling the game's function for every channel
+    bool activeColorDirect = true;
+    bool activeColorChecked = false;
+    u32 activeColorMismatches = 0;
     std::set<int> colorDifferencesLogged;
     bool hideDisabledParticles = true;
     // Debug tools normally switch the CPU optimizations off, this keeps them on
@@ -295,6 +300,18 @@ private:
     u32 perfNodeDraws = 0;
     u32 perfCount = 0;
     double perfHookSum[8] = {};
+
+    // GPU time of the culling passes (kind 0) and of the layer draws (kind 1), read a few frames later
+    // so that nothing waits for the GPU. Only while the [perf] lines are on and the debug text is off.
+    u32 perfGpuQuery[2][3] = {};
+    bool perfGpuIssued[2][3] = {};
+    bool perfGpuActive[2] = { false, false };
+    u64 perfGpuFrame = 0;
+    double perfGpuSum[2] = {}, perfGpuMax[2] = {};
+    u32 perfGpuCount[2] = {};
+    void perfGpuCollect();
+    void perfGpuBegin(int kind);
+    void perfGpuEnd(int kind);
     double perfUpdateSum = 0.0, perfUpdateMax = 0.0;
     double perfLoopSum = 0.0, perfLoopMax = 0.0;
     u32 perfUpdateCount = 0, perfLoopCount = 0;

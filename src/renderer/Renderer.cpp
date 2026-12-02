@@ -81,6 +81,7 @@ bool Renderer::init(PlayLayer* layer, CCArray* levelObjects) {
     currentRenderer = this;
 
     glGenQueries(1, &timeElapsedQuery);
+    glGenQueries(6, &perfGpuQuery[0][0]);
 
     ingameEnableDisable = Mod::get()->getSettingValue<bool>("ingame_enable");
     showRuntimeObjects  = Mod::get()->getSettingValue<bool>("show_runtime_objects");
@@ -97,6 +98,7 @@ bool Renderer::init(PlayLayer* layer, CCArray* levelObjects) {
     tintOnGPU           = Mod::get()->getSettingValue<bool>("tint_triggers");
     fadeOnGPU           = Mod::get()->getSettingValue<bool>("fade_triggers");
     useActiveColors     = Mod::get()->getSettingValue<bool>("active_colors");
+    cullBlackBlending   = Mod::get()->getSettingValue<bool>("cull_black_blending");
     hideDisabledParticles = Mod::get()->getSettingValue<bool>("hide_disabled_particles");
     keepOptimizationsInDebug = Mod::get()->getSettingValue<bool>("debug_keep_optimizations");
     blog::info(
@@ -442,6 +444,12 @@ void Renderer::terminate() {
         glDeleteQueries(1, &timeElapsedQuery);
         timeElapsedQuery = 0;
     }
+    if (perfGpuQuery[0][0]) {
+        glDeleteQueries(6, &perfGpuQuery[0][0]);
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; i < 3; i++)
+                perfGpuQuery[k][i] = 0;
+    }
 
     Shader** shaders[] = { &shader, &basicShader, &cullingComputeShader, &cullingScanShader, &cullingCopyShader };
     for (Shader** s : shaders) {
@@ -711,6 +719,9 @@ void Renderer::prepareShaderUniforms() {
     if (collectDiagnostics)
         gameState.u_gameStateFlags |= GAME_STATE_COLLECT_DIAGNOSTICS;
 
+    if (cullBlackBlending)
+        gameState.u_gameStateFlags |= GAME_STATE_CULL_BLACK_BLENDING;
+
     if (layer->m_skipAudioStep)
         gameState.u_audioScale = FMODAudioEngine::sharedEngine()->getMeteringValue();
     else
@@ -764,7 +775,25 @@ void Renderer::prepareColorChannelBuffer() {
 
         // The game draws with activeColorForIndex, which also has the pulses that copy the color of another
         // channel. The color of the sprite doesn't have them, so the bricks of a level pulsing like that stay white.
-        ccColor3B activeColor = effectManager->activeColorForIndex((int)id);
+        // activeColorForIndex gives black for 1010, white for 1011 and 0, and else the 3 bytes at 0x143 of the
+        // color sprite. Reading them here saves a call and a lookup for every channel every frame. The first
+        // frame checks that this gives the same as the game's function.
+        ccColor3B activeColor;
+        if (id == 1010) {
+            activeColor = { 0, 0, 0 };
+        } else if (id == 1011 || id == 0) {
+            activeColor = { 255, 255, 255 };
+        } else {
+            std::memcpy(&activeColor, (const char*)sprite + 0x143, sizeof(activeColor));
+        }
+
+        if (!activeColorDirect || !activeColorChecked) {
+            ccColor3B real = effectManager->activeColorForIndex((int)id);
+            if (!activeColorChecked && (real.r != activeColor.r || real.g != activeColor.g || real.b != activeColor.b))
+                activeColorMismatches++;
+            activeColor = real;
+        }
+
         if (activeColor.r != sprite->m_color.r || activeColor.g != sprite->m_color.g || activeColor.b != sprite->m_color.b) {
             if (colorDifferencesLogged.size() < 40 && colorDifferencesLogged.insert((int)id).second) {
                 geode::log::info(
@@ -779,6 +808,16 @@ void Renderer::prepareColorChannelBuffer() {
                 channelColor.g = activeColor.g;
                 channelColor.b = activeColor.b;
             }
+        }
+    }
+
+    if (!activeColorChecked) {
+        activeColorChecked = true;
+        if (activeColorMismatches > 0) {
+            activeColorDirect = false;
+            geode::log::warn("[colors] reading the active color from the sprite differs from the game's function for {} channels, calling the function for every channel", activeColorMismatches);
+        } else {
+            geode::log::info("[colors] reading the active color from the sprite gives the same as the game's function");
         }
     }
 
@@ -965,6 +1004,11 @@ void Renderer::draw() {
         glBeginQuery(GL_TIME_ELAPSED, timeElapsedQuery);
     }
 
+    // Two GPU timers for the [perf] line, they can't run together with the one of the debug text
+    const bool gpuTimers = perf && !debugTextEnabled;
+    if (gpuTimers)
+        perfGpuCollect();
+
     fetchBlendingStates();
     if (perf)
         perfFetchEnd = perfNow();
@@ -1012,7 +1056,11 @@ void Renderer::draw() {
 
         if (perf)
             perfPredrawStart = perfNow();
+        if (gpuTimers)
+            perfGpuBegin(0);
         objectBatch.predraw();
+        if (gpuTimers)
+            perfGpuEnd(0);
         if (perf)
             perfPredrawEnd = perfNow();
 
@@ -1025,6 +1073,10 @@ void Renderer::draw() {
     // The uniform buffer, draw commands and raw sprites texture that all layers use. Once per frame
     // here, not once per layer.
     objectBatch.bindDrawBuffers();
+
+    // Runs until finish(), which is where the layers are done
+    if (gpuTimers)
+        perfGpuBegin(1);
 
     renderingTimer.start();
 
@@ -1112,7 +1164,55 @@ void Renderer::perfBeginFrame(double now) {
         perfLoopSum = perfLoopMax = 0.0;
         perfUpdateCount = perfLoopCount = 0;
         for (int i = 0; i < 8; i++) perfHookSum[i] = 0.0;
+        for (int k = 0; k < 2; k++) {
+            perfGpuSum[k] = 0.0;
+            perfGpuMax[k] = 0.0;
+            perfGpuCount[k] = 0;
+        }
         perfWindowStart = now;
+    }
+}
+
+void Renderer::perfGpuBegin(int kind) {
+    u32 slot = (u32)(perfGpuFrame % 3);
+    glBeginQuery(GL_TIME_ELAPSED, perfGpuQuery[kind][slot]);
+    perfGpuIssued[kind][slot] = true;
+    perfGpuActive[kind] = true;
+}
+
+void Renderer::perfGpuEnd(int kind) {
+    glEndQuery(GL_TIME_ELAPSED);
+    perfGpuActive[kind] = false;
+}
+
+void Renderer::perfGpuCollect() {
+    // A query that is still running (a frame that never got to finish) is ended first
+    for (int kind = 0; kind < 2; kind++) {
+        if (perfGpuActive[kind])
+            perfGpuEnd(kind);
+    }
+
+    perfGpuFrame++;
+    u32 slot = (u32)(perfGpuFrame % 3);
+
+    // The slot was used 3 frames ago, its result is there by now. If it isn't, skip it instead of waiting.
+    for (int kind = 0; kind < 2; kind++) {
+        if (!perfGpuIssued[kind][slot])
+            continue;
+        perfGpuIssued[kind][slot] = false;
+
+        GLuint available = 0;
+        glGetQueryObjectuiv(perfGpuQuery[kind][slot], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available)
+            continue;
+
+        GLint64 nanoseconds = 0;
+        glGetQueryObjecti64v(perfGpuQuery[kind][slot], GL_QUERY_RESULT, &nanoseconds);
+
+        double ms = (double)nanoseconds / 1000000.0;
+        perfGpuSum[kind] += ms;
+        perfGpuMax[kind] = std::max(perfGpuMax[kind], ms);
+        perfGpuCount[kind]++;
     }
 }
 
@@ -1145,7 +1245,7 @@ void Renderer::perfLog(double windowMs) {
     double c = (double)perfCount;
 
     blog::info(
-        "[perf] {} frames, {:.1f} fps | frame ms: avg {:.2f} p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f} sd {:.2f} | cpu ms avg(max): draw {:.2f}({:.2f}) fetch {:.2f}({:.2f}) prep {:.2f}({:.2f}) predraw {:.2f}({:.2f}) layers {:.2f}({:.2f}) in {:.0f} draws/frame | game update {:.2f}({:.2f}) | per frame inside update: visibility {:.2f} move {:.2f} rotation {:.2f} transform {:.2f} renderer.update {:.2f} | inside visibility: colors {:.2f} particles {:.2f}",
+        "[perf] {} frames, {:.1f} fps | frame ms: avg {:.2f} p50 {:.2f} p95 {:.2f} p99 {:.2f} max {:.2f} sd {:.2f} | cpu ms avg(max): draw {:.2f}({:.2f}) fetch {:.2f}({:.2f}) prep {:.2f}({:.2f}) predraw {:.2f}({:.2f}) layers {:.2f}({:.2f}) in {:.0f} draws/frame | game update {:.2f}({:.2f}) | per frame inside update: visibility {:.2f} move {:.2f} rotation {:.2f} transform {:.2f} renderer.update {:.2f} | inside visibility: colors {:.2f} particles {:.2f} | gpu ms avg(max): culling {:.2f}({:.2f}) layers {:.2f}({:.2f})",
         n, (double)n * 1000.0 / windowMs,
         avg, pct(0.5), pct(0.95), pct(0.99), (double)sorted.back(), sd,
         perfSum[0] / c, perfMax[0], perfSum[1] / c, perfMax[1], perfSum[2] / c, perfMax[2],
@@ -1153,12 +1253,17 @@ void Renderer::perfLog(double windowMs) {
         (double)perfNodeDraws / c,
         perfUpdateCount ? perfUpdateSum / (double)perfUpdateCount : 0.0, perfUpdateMax,
         perfHookSum[0] / (double)n, perfHookSum[1] / (double)n, perfHookSum[2] / (double)n, perfHookSum[3] / (double)n, perfHookSum[4] / (double)n,
-        perfHookSum[5] / (double)n, perfHookSum[6] / (double)n
+        perfHookSum[5] / (double)n, perfHookSum[6] / (double)n,
+        perfGpuCount[0] ? perfGpuSum[0] / (double)perfGpuCount[0] : 0.0, perfGpuMax[0],
+        perfGpuCount[1] ? perfGpuSum[1] / (double)perfGpuCount[1] : 0.0, perfGpuMax[1]
     );
 }
 
 void Renderer::finish() {
     renderingTimer.stop();
+
+    if (perfGpuActive[1])
+        perfGpuEnd(1);
 
     if (debugTextEnabled) {
         renderTime = 0;

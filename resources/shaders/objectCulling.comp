@@ -266,15 +266,21 @@ void processSprite(uint spriteIndex) {
     if (color.a <= 0.0)
         return;
 
+    // Sprites of color channels that are blending are drawn additively. The channels can start and stop
+    // blending while the level plays, so this is decided here every frame.
+    uint blendingChannel = min(sprite.blendingChannel, uint(COLOR_CHANNEL_COUNT - 1));
+    bool isBlending = BITMAP_GET(u_channelBlending, blendingChannel) != 0u;
+
+    // An additive sprite adds its color (times the texture, at most 1) to the screen. When that is less
+    // than half of a step of 8 bit color it adds nothing, so it isn't drawn at all.
+    if (isBlending && (u_gameStateFlags & GAME_STATE_CULL_BLACK_BLENDING) != 0u && max(color.r, max(color.g, color.b)) < 0.002)
+        return;
+
     //// SAVE DATA INTO RAW SPRITE BUFFER ////
     writeRawSprite(spriteIndex, color, objectPosition, objectLocalTransform);
 
     //// CHOOSE THE DRAW PASS ////
-    // Sprites of color channels that are blending are drawn additively. The channels can start and stop
-    // blending while the level plays, so this is decided here every frame.
-    uint blendingChannel = min(sprite.blendingChannel, uint(COLOR_CHANNEL_COUNT - 1));
-
-    if (BITMAP_GET(u_channelBlending, blendingChannel) != 0u) {
+    if (isBlending) {
         blendIndexCount += sprite.indexCount;
         u_spriteStates[spriteIndex] = 2u;
     } else {

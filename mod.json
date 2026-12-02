@@ -6,7 +6,7 @@
 	},
 	"id": "iliashdz.bismuth",
 	"name": "Bismuth (experimental)",
-	"version": "v0.1.0-alpha.33",
+	"version": "v0.1.0-alpha.35",
 	"developer": "IliasHDZ",
 	"description": "Rendering optimization mod",
 	"dependencies": {
@@ -76,6 +76,12 @@
 			"type": "bool",
 			"default": true,
 			"description": "Particle objects (fog, smoke) in a group that a toggle trigger turned off are deactivated like the game does, without running its whole pre-visibility step. Next level load."
+		},
+		"cull_black_blending": {
+			"name": "Don't draw black additive sprites",
+			"type": "bool",
+			"default": true,
+			"description": "Sprites of blending color channels add their color to the screen. When that color is black they add nothing, this skips drawing them. Saves GPU time in levels with many black blending objects. Next level load."
 		},
 		"active_colors": {
 			"name": "Draw the game's active colors",
