@@ -5,6 +5,11 @@
 #include <Geode/binding/ParticleGameObject.hpp>
 #include <Geode/binding/GameToolbox.hpp>
 #include <dlfcn.h>
+
+// The GL headers of the build have GL_QUERY_RESULT but not this one, it is 0x8867 in OpenGL ES 3
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
 #include <cstring>
 #include <chrono>
 #include <set>
