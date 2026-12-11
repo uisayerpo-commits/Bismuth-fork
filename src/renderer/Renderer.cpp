@@ -85,6 +85,10 @@ bool Renderer::init(PlayLayer* layer, CCArray* levelObjects) {
     // return before anything is added to the scene, the destructor cleans up the rest.
     currentRenderer = this;
 
+#ifdef GEODE_ANDROID
+    es::loadTimerQueries();
+    geode::log::info("[perf] GPU timer queries: {}", es::timerQueriesAvailable ? "available" : "not supported by this GPU");
+#endif
     glGenQueries(1, &timeElapsedQuery);
     glGenQueries(6, &perfGpuQuery[0][0]);
 
@@ -1211,7 +1215,7 @@ void Renderer::perfGpuCollect() {
         if (!available)
             continue;
 
-        GLint64 nanoseconds = 0;
+        int64_t nanoseconds = 0;
         glGetQueryObjecti64v(perfGpuQuery[kind][slot], GL_QUERY_RESULT, &nanoseconds);
 
         double ms = (double)nanoseconds / 1000000.0;

@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 
 namespace es {
@@ -58,6 +59,7 @@ inline void DeleteQueries(int, const unsigned*) {}
 inline void BeginQuery(unsigned, unsigned) {}
 inline void EndQuery(unsigned) {}
 inline void GetQueryObjecti64v(unsigned, unsigned, int64_t* value) { *value = 0; }
+inline void GetQueryObjectuiv(unsigned, unsigned, unsigned* value) { *value = 0; }
 inline void PolygonMode(unsigned, unsigned) {}
 inline void VertexAttribLPointer(unsigned, int, unsigned, int, const void*) {}
 inline void GetBufferSubData(unsigned, std::ptrdiff_t, std::ptrdiff_t, void*) {}
@@ -133,6 +135,37 @@ inline void (*DeleteQueries)(int, const unsigned*) = fb::DeleteQueries;
 inline void (*BeginQuery)(unsigned, unsigned) = fb::BeginQuery;
 inline void (*EndQuery)(unsigned) = fb::EndQuery;
 inline void (*GetQueryObjecti64v)(unsigned, unsigned, int64_t*) = fb::GetQueryObjecti64v;
+inline void (*GetQueryObjectuiv)(unsigned, unsigned, unsigned*) = fb::GetQueryObjectuiv;
+
+// The timer queries are an extension in OpenGL ES (GL_EXT_disjoint_timer_query, the functions end in EXT).
+// Without it the stand-ins above stay, and every time that is asked for is 0. Call once with a GL context.
+inline bool timerQueriesAvailable = false;
+
+inline void loadTimerQueries() {
+    if (timerQueriesAvailable)
+        return;
+
+    const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
+    if (!extensions || !std::strstr(extensions, "GL_EXT_disjoint_timer_query"))
+        return;
+
+    auto gen    = load<void (*)(int, unsigned*)>("glGenQueriesEXT");
+    auto del    = load<void (*)(int, const unsigned*)>("glDeleteQueriesEXT");
+    auto begin  = load<void (*)(unsigned, unsigned)>("glBeginQueryEXT");
+    auto end    = load<void (*)(unsigned)>("glEndQueryEXT");
+    auto result = load<void (*)(unsigned, unsigned, int64_t*)>("glGetQueryObjecti64vEXT");
+    auto avail  = load<void (*)(unsigned, unsigned, unsigned*)>("glGetQueryObjectuivEXT");
+    if (!gen || !del || !begin || !end || !result || !avail)
+        return;
+
+    GenQueries = gen;
+    DeleteQueries = del;
+    BeginQuery = begin;
+    EndQuery = end;
+    GetQueryObjecti64v = result;
+    GetQueryObjectuiv = avail;
+    timerQueriesAvailable = true;
+}
 inline void (*PolygonMode)(unsigned, unsigned) = fb::PolygonMode;
 inline void (*VertexAttribLPointer)(unsigned, int, unsigned, int, const void*) = fb::VertexAttribLPointer;
 inline void (*GetBufferSubData)(unsigned, std::ptrdiff_t, std::ptrdiff_t, void*) = fb::GetBufferSubData;
@@ -279,6 +312,8 @@ inline void (*GetBufferSubData)(unsigned, std::ptrdiff_t, std::ptrdiff_t, void*)
 #define glEndQuery (*es::EndQuery)
 #undef glGetQueryObjecti64v
 #define glGetQueryObjecti64v (*es::GetQueryObjecti64v)
+#undef glGetQueryObjectuiv
+#define glGetQueryObjectuiv (*es::GetQueryObjectuiv)
 #undef glPolygonMode
 #define glPolygonMode (*es::PolygonMode)
 #undef glVertexAttribLPointer
